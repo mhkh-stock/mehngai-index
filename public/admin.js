@@ -39,6 +39,10 @@
       var data = await res.json();
       if (!res.ok) { result.textContent = 'Error: ' + (data.error || res.status); return; }
       result.textContent = 'Saved week ' + data.week_ended + ' (' + data.items + ' items). Re-posting this week later will replace it, not duplicate it.';
+      if (data.warnings && data.warnings.length) {
+        result.textContent += ' ' + data.warnings.join(' ');
+        result.classList.add('warn');
+      }
       if (data.items < 51) {
         result.textContent += ' Warning: only ' + data.items + ' of the 51 SPI items were posted — the other items will show a blank "now" price on the homepage until a full week is posted.';
         result.classList.add('warn');

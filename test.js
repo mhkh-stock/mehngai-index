@@ -11,7 +11,7 @@ const C = require('./public/csv-parse.js');
 
 // Dummy fixture code for the test server only — the real server has no
 // default code; it refuses to start without ADMIN_CODE set in the env.
-const TEST_CODE = 'test-admin-code';
+const TEST_CODE = 'test-admin-code-1234'; // >=16 chars
 
 const PORT = 3049;
 const DB = path.join(__dirname, 'data', 'test.sqlite');
@@ -21,15 +21,15 @@ function check(name, cond, extra) {
   if (cond) { passed++; console.log('PASS ' + name); }
   else { failed++; console.log('FAIL ' + name + (extra !== undefined ? ' — ' + JSON.stringify(extra) : '')); }
 }
-function req(method, p, body) {
+function req(method, p, body, extraHeaders) {
   return new Promise((resolve, reject) => {
     const data = body ? JSON.stringify(body) : null;
-    const r = require('node:http').request(BASE + p, {
-      method, headers: data ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) } : {},
-    }, (res) => {
+    const headers = { ...(extraHeaders || {}) };
+    if (data) { headers['Content-Type'] = 'application/json'; headers['Content-Length'] = Buffer.byteLength(data); }
+    const r = require('node:http').request(BASE + p, { method, headers }, (res) => {
       let raw = '';
       res.on('data', (c) => { raw += c; });
-      res.on('end', () => { try { resolve({ status: res.statusCode, json: JSON.parse(raw) }); } catch { resolve({ status: res.statusCode, raw }); } });
+      res.on('end', () => { try { resolve({ status: res.statusCode, headers: res.headers, json: JSON.parse(raw) }); } catch { resolve({ status: res.statusCode, headers: res.headers, raw }); } });
     });
     r.on('error', reject);
     if (data) r.write(data);
@@ -47,7 +47,7 @@ async function main() {
   try { fs.unlinkSync(DB + '-wal'); } catch {}
   try { fs.unlinkSync(DB + '-shm'); } catch {}
   let child = spawn(process.execPath, [path.join(__dirname, 'server.js')], {
-    env: { ...process.env, PORT: String(PORT), DB_FILE: DB, ADMIN_CODE: TEST_CODE }, stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, PORT: String(PORT), DB_FILE: DB, ADMIN_CODE: TEST_CODE, TRUST_PROXY: '1' }, stdio: ['ignore', 'pipe', 'pipe'],
   });
   let out = '';
   child.stdout.on('data', (d) => { out += d; });
@@ -119,6 +119,11 @@ async function main() {
     check('seed: 51 items', spi.items.length === 51, spi.items.length);
     check('seed: 10-week trend', spi.weeks.length === 10, spi.weeks.length);
     check('seed: 5 quintiles', spi.quintiles.length === 5, spi.quintiles.length);
+    check('source label computed from latest week (seed)', spi.source === 'PBS SPI, week ended 29-10-2026', spi.source);
+    check('freshness present with age + stale flag',
+      spi.freshness && typeof spi.freshness.age_days === 'number' && typeof spi.freshness.is_stale === 'boolean', spi.freshness);
+    check('seed week is stale by Dec 2026 audit date or honestly aged',
+      spi.freshness.age_days >= 0 && (spi.freshness.age_days <= 10 || spi.freshness.is_stale === true), spi.freshness);
     check('latest week 2026-10-29, SPI 373.51, WoW -0.35, YoY 11.32',
       spi.latest.week_ended === '2026-10-29' && spi.latest.combined_spi === 373.51
       && spi.latest.wow_pct === -0.35 && spi.latest.yoy_pct === 11.32, spi.latest);
@@ -148,6 +153,8 @@ async function main() {
     const after1 = (await req('GET', '/api/spi')).json;
     check('latest week is now 2026-11-05', after1.latest.week_ended === '2026-11-05' && after1.latest.combined_spi === 375, after1.latest);
     check('weeks grew 10 -> 11', after1.weeks.length === 11, after1.weeks.length);
+    check('source label follows new week (not hardcoded seed)',
+      after1.source === 'PBS SPI, week ended 05-11-2026', after1.source);
     const good2 = await req('POST', '/api/admin/spi-week', {
       code: TEST_CODE, week_ended: '2026-11-05', combined_spi: 376.00, wow_pct: 0.50, yoy_pct: 11.60,
       items: [{ name: 'Tomatoes', unit: '1 kg', price_now: 131.00, price_prev_week: 125.70, price_year_ago: 180.00 }],
@@ -171,6 +178,42 @@ async function main() {
     check('blank wow/yoy stored as null, not 0', blankWeek && blankWeek.wow_pct === null && blankWeek.yoy_pct === null, blankWeek);
     const blankQ1 = after3.quintiles.find((q) => q.label === 'Q1');
     check('blank quintile changes stored as null, not 0', blankQ1 && blankQ1.wow_pct === null && blankQ1.yoy_pct === null, blankQ1);
+    // 5c. Validation + gap warning + throttle + headers.
+    const badDate = await req('POST', '/api/admin/spi-week',
+      { code: TEST_CODE, week_ended: '2026-02-30', combined_spi: 380 });
+    check('impossible date -> 400', badDate.status === 400, badDate.status);
+    const future = await req('POST', '/api/admin/spi-week',
+      { code: TEST_CODE, week_ended: '2099-01-01', combined_spi: 380 });
+    check('future week -> 400', future.status === 400, future.status);
+    const badSpi = await req('POST', '/api/admin/spi-week',
+      { code: TEST_CODE, week_ended: '2026-11-19', combined_spi: -5 });
+    check('negative SPI -> 400', badSpi.status === 400, badSpi.status);
+    const gap = await req('POST', '/api/admin/spi-week',
+      { code: TEST_CODE, week_ended: '2026-12-03', combined_spi: 380, items: [] });
+    check('skipped week accepted with gap warning',
+      gap.status === 200 && Array.isArray(gap.json.warnings) &&
+      gap.json.warnings.some((w) => w.includes('Gap warning')), gap.json);
+    const spiRes = await req('GET', '/api/spi');
+    check('security headers present',
+      spiRes.headers['x-content-type-options'] === 'nosniff' &&
+      spiRes.headers['x-frame-options'] === 'DENY', spiRes.headers);
+    for (let i = 0; i < 10; i++) {
+      await req('POST', '/api/admin/spi-week',
+        { code: 'wrong-guess', week_ended: '2026-12-10', combined_spi: 381 },
+        { 'X-Forwarded-For': '198.51.100.21' });
+    }
+    const locked = await req('POST', '/api/admin/spi-week',
+      { code: TEST_CODE, week_ended: '2026-12-10', combined_spi: 381 },
+      { 'X-Forwarded-For': '198.51.100.21' });
+    check('admin locked out after 10 failures (429)', locked.status === 429, locked.status);
+    const otherIp = await req('POST', '/api/admin/spi-week',
+      { code: TEST_CODE, week_ended: '2026-12-10', combined_spi: 381, items: [] },
+      { 'X-Forwarded-For': '198.51.100.22' });
+    check('admin from another IP still works', otherIp.status === 200, otherIp.status);
+    const big = await req('POST', '/api/admin/spi-week',
+      { code: TEST_CODE, week_ended: '2026-12-17', combined_spi: 382, items: [{ name: 'x'.repeat(600000) }] });
+    check('oversize body -> 413 JSON (socket not destroyed)',
+      big.status === 413 && big.json && big.json.error === 'request body too large', big.status);
     // 6. Static pages serve.
     const home = await req('GET', '/');
     check('homepage serves (200, has basket + SPI sections)', home.status === 200, home.status);
@@ -178,8 +221,10 @@ async function main() {
     check('admin page serves (200)', adminPage.status === 200, adminPage.status);
     const csvJs = await req('GET', '/csv-parse.js');
     check('shared csv parser serves (200)', csvJs.status === 200, csvJs.status);
-    check('homepage has 10-week trend table + EXAMPLE note',
-      typeof home.raw === 'string' && home.raw.includes('id="trendBody"') && home.raw.includes('id="exampleNote"'), 'missing trendBody/exampleNote');
+    check('homepage has trend table + EXAMPLE note + stale banner',
+      typeof home.raw === 'string' && home.raw.includes('id="trendBody"') &&
+      home.raw.includes('id="exampleNote"') && home.raw.includes('id="staleBanner"'),
+      'missing trendBody/exampleNote/staleBanner');
     // 7. Seed repair: simulate the stale-DB drift (local DB shipped with 43
     // of 51 items) — delete 2 items, restart, the server must restore them.
     child.kill();
@@ -192,7 +237,7 @@ async function main() {
       fixDb.close();
     }
     child = spawn(process.execPath, [path.join(__dirname, 'server.js')], {
-      env: { ...process.env, PORT: String(PORT), DB_FILE: DB, ADMIN_CODE: TEST_CODE }, stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, PORT: String(PORT), DB_FILE: DB, ADMIN_CODE: TEST_CODE, TRUST_PROXY: '1' }, stdio: ['ignore', 'pipe', 'pipe'],
     });
     child.stdout.on('data', (d) => { out += d; });
     child.stderr.on('data', (d) => { out += d; });

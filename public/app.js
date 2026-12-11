@@ -167,6 +167,13 @@
       $('spiYoy').textContent = pctStr(d.latest.yoy_pct);
       spiDates = { now: d.latest.week_ended, prev: d.prev_week_ended, year: d.year_ago_ended };
       $('spiSource').textContent = 'Official data — source: ' + d.source + '. Base year 2015-16 = 100. 51 essential items, 50 markets, 17 cities.';
+      if (d.freshness && d.freshness.is_stale) {
+        $('staleBanner').style.display = '';
+        $('staleBanner').textContent = d.freshness.message;
+      } else if (d.freshness) {
+        $('staleBanner').style.display = '';
+        $('staleBanner').textContent = '✓ ' + d.freshness.message;
+      }
       $('thNow').textContent = 'Now (' + d.latest.week_ended + ')';
       $('thPrev').textContent = 'Last week (' + d.prev_week_ended + ')';
       $('thYear').textContent = 'Last year (' + d.year_ago_ended + ')';
