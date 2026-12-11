@@ -3,6 +3,8 @@
 **Your personal inflation rate, from your own household basket — plus Pakistan's
 official weekly SPI prices.**
 
+**Live:** https://mehngai-index.netlify.app (Netlify)
+
 Government ka number sab ka average hai. Yeh tool aapka apna number nikalta
 hai: aap jo khareedte hain, usi ke daam se.
 
